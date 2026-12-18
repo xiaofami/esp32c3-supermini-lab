@@ -55,7 +55,6 @@ static bool g_ntpConfigured = false;
 static bool g_timeSynced = false;
 static unsigned long g_lastNtpCheckMs = 0;
 static unsigned long g_lastStatusMs = 0;
-static unsigned long g_lastDrawMs = 0;
 static String g_apSsid = "";
 static bool g_webStarted = false;
 static unsigned long g_restartAtMs = 0;  // 0 = no pending restart
@@ -65,17 +64,28 @@ static int g_page = 0;  // 0=time, 1=status/date
 static const int PAGE_COUNT = 2;
 
 struct ButtonState {
-  bool stablePressed = false;
-  bool lastRawPressed = false;
-  unsigned long lastDebounceMs = 0;
+  bool pressed = false;
   unsigned long pressStartMs = 0;
   bool longFired = false;
+  uint32_t lastPressSeq = 0;
+  uint32_t lastReleaseSeq = 0;
+  unsigned long highSinceMs = 0;  // sustained-HIGH candidate for a dropped release
 };
 
 static ButtonState g_btn;
-static const unsigned long DEBOUNCE_MS = 40;
-static const unsigned long SHORT_PRESS_MAX_MS = 1500;
 static const unsigned long LONG_PRESS_MS = 3000;
+static const unsigned long ISR_DEBOUNCE_MS = 30;
+
+// ISR-latched button edges (GPIO9 BOOT, active LOW). The ISR only records the
+// level and timestamps; every decision is made in loop()/handleButton().
+static volatile bool g_isrLevel = false;        // last accepted level (true = pressed)
+static volatile uint32_t g_isrLastEdgeMs = 0;   // last accepted edge, used for debounce
+static volatile uint32_t g_isrPressMs = 0;      // timestamp of the last accepted press
+static volatile uint32_t g_isrReleaseMs = 0;    // timestamp of the last accepted release
+static volatile uint32_t g_isrPressSeq = 0;     // incremented on each accepted press
+static volatile uint32_t g_isrReleaseSeq = 0;   // incremented on each accepted release
+
+static String g_lastDisplayKey = "";
 
 // ---------------------------- Helpers ----------------------------
 static void logWifi(const String &msg) {
@@ -85,11 +95,6 @@ static void logWifi(const String &msg) {
 
 static void logTime(const String &msg) {
   Serial.print("[TIME] ");
-  Serial.println(msg);
-}
-
-static void logBtn(const String &msg) {
-  Serial.print("[BTN] ");
   Serial.println(msg);
 }
 
@@ -370,7 +375,10 @@ static void handleTime() {
     // sanity check: year >= 2024
     if (timeinfo.tm_year + 1900 >= 2024) {
       g_timeSynced = true;
-      logTime("synced");
+      char tbuf[16];
+      strftime(tbuf, sizeof(tbuf), "%H:%M:%S", &timeinfo);
+      const char *tzEnv = getenv("TZ");
+      logTime("synced tz=" + String(tzEnv ? tzEnv : "null") + " local=" + String(tbuf));
     }
   } else {
     // not synced yet; keep waiting (log occasionally)
@@ -383,43 +391,89 @@ static void handleTime() {
 }
 
 // ---------------------------- Button handling ----------------------------
+// ISR: keep it minimal (no Serial, no delay, no display calls).
+static void IRAM_ATTR bootButtonIsr() {
+  uint32_t now = millis();
+  bool pressed = (digitalRead(BOOT_PIN) == LOW);
+  if (pressed == g_isrLevel) {
+    return;  // bounce returned to the same level
+  }
+  if ((uint32_t)(now - g_isrLastEdgeMs) < ISR_DEBOUNCE_MS) {
+    return;  // software debounce: ignore edges too close together
+  }
+  g_isrLastEdgeMs = now;
+  g_isrLevel = pressed;
+  if (pressed) {
+    g_isrPressMs = now;
+    g_isrPressSeq++;
+  } else {
+    g_isrReleaseMs = now;
+    g_isrReleaseSeq++;
+  }
+}
+
+// Consume the edges latched by the ISR. A short press has no upper duration
+// limit: any release that is not part of a long press switches the page.
+static void onShortPress() {
+  g_page = (g_page + 1) % PAGE_COUNT;
+  Serial.print("[BTN] short press page=");
+  Serial.println(g_page);
+}
+
 static void handleButton() {
-  bool rawPressed = (digitalRead(BOOT_PIN) == LOW);  // INPUT_PULLUP, pressed=LOW
   unsigned long now = millis();
 
-  if (rawPressed != g_btn.lastRawPressed) {
-    g_btn.lastDebounceMs = now;
-    g_btn.lastRawPressed = rawPressed;
+  // Consistent snapshot of the ISR state (32-bit reads are atomic, but the
+  // sequence/timestamp pairs must not be torn across an edge).
+  noInterrupts();
+  uint32_t pressSeq = g_isrPressSeq;
+  uint32_t pressMs = g_isrPressMs;
+  uint32_t releaseSeq = g_isrReleaseSeq;
+  interrupts();
+
+  if (pressSeq != g_btn.lastPressSeq) {
+    g_btn.lastPressSeq = pressSeq;
+    g_btn.pressed = true;
+    g_btn.pressStartMs = pressMs;
+    g_btn.longFired = false;
   }
 
-  if ((now - g_btn.lastDebounceMs) < DEBOUNCE_MS) {
-    return;
-  }
-
-  if (rawPressed != g_btn.stablePressed) {
-    // stable state changed
-    g_btn.stablePressed = rawPressed;
-    if (g_btn.stablePressed) {
-      // press started
-      g_btn.pressStartMs = now;
-      g_btn.longFired = false;
-    } else {
-      // released
-      unsigned long held = now - g_btn.pressStartMs;
-      if (!g_btn.longFired && held < SHORT_PRESS_MAX_MS) {
-        g_page = (g_page + 1) % PAGE_COUNT;
-        logBtn("short press page=" + String(g_page));
+  bool releasedByIsr = false;
+  if (releaseSeq != g_btn.lastReleaseSeq) {
+    g_btn.lastReleaseSeq = releaseSeq;
+    releasedByIsr = true;
+    if (g_btn.pressed) {
+      g_btn.pressed = false;
+      if (!g_btn.longFired) {
+        onShortPress();
       }
-      // if longFired, action already taken
+      // if longFired, the action was already taken
     }
   }
 
-  // long press detection while held
-  if (g_btn.stablePressed && !g_btn.longFired) {
+  // Safety net: a press+release shorter than the ISR debounce window would
+  // leave us stuck in "pressed" (and later fire a bogus long press). If the
+  // pin stays HIGH well past any contact bounce, synthesize the release.
+  if (!releasedByIsr && g_btn.pressed && digitalRead(BOOT_PIN) == HIGH) {
+    if (g_btn.highSinceMs == 0) {
+      g_btn.highSinceMs = now;
+    } else if (now - g_btn.highSinceMs >= 50) {
+      g_btn.highSinceMs = 0;
+      g_btn.pressed = false;
+      if (!g_btn.longFired) {
+        onShortPress();
+      }
+    }
+  } else {
+    g_btn.highSinceMs = 0;
+  }
+
+  // Long press detection while held
+  if (g_btn.pressed && !g_btn.longFired) {
     unsigned long held = now - g_btn.pressStartMs;
     if (held >= LONG_PRESS_MS) {
       g_btn.longFired = true;
-      logBtn("long press clear wifi");
+      Serial.println("[BTN] long press clear wifi");
       clearWifiCreds();
       Serial.flush();
       delay(100);
@@ -544,6 +598,46 @@ static void renderDisplay() {
   u8g2.sendBuffer();
 }
 
+// ---------------------------- Display refresh policy ----------------------------
+// Redraw only when the visible content changes: the key below covers every field
+// renderDisplay() depends on. Time-driven changes happen at most once per second
+// (the status page shows seconds), while button/page changes redraw immediately.
+static bool readLocalTime(struct tm &ti) {
+  if (!getLocalTime(&ti, 0)) {
+    return false;
+  }
+  return (ti.tm_year + 1900 >= 2024);
+}
+
+static String buildDisplayKey() {
+  String key;
+  key.reserve(48);
+  key += String((int)g_wifiState);
+  key += '|';
+  key += String(g_page);
+  key += '|';
+  key += g_timeSynced ? 'S' : '-';
+
+  struct tm ti;
+  bool timeValid = readLocalTime(ti);
+  key += timeValid ? 'T' : '-';
+  // Time is only drawn outside the AP page (which shows SSID/IP/password).
+  if (timeValid && g_wifiState != WifiState::AP_CONFIG) {
+    char buf[16];
+    if (g_page == 0) {
+      snprintf(buf, sizeof(buf), "%02d:%02d", ti.tm_hour, ti.tm_min);
+    } else {
+      snprintf(buf, sizeof(buf), "%02d-%02d %02d", ti.tm_mon + 1, ti.tm_mday, ti.tm_sec);
+    }
+    key += buf;
+  }
+  if (g_wifiState == WifiState::AP_CONFIG) {
+    key += '|';
+    key += g_apSsid;
+  }
+  return key;
+}
+
 // ---------------------------- Status log ----------------------------
 static const char *wifiStateName(WifiState s) {
   switch (s) {
@@ -577,6 +671,13 @@ static void printStatus() {
   Serial.print(g_timeSynced ? "yes" : "no");
   Serial.print(" page=");
   Serial.print(g_page);
+  struct tm ti;
+  if (getLocalTime(&ti, 0)) {
+    char tbuf[16];
+    strftime(tbuf, sizeof(tbuf), "%H:%M:%S", &ti);
+    Serial.print(" local=");
+    Serial.print(tbuf);
+  }
   Serial.print(" heap=");
   Serial.println(ESP.getFreeHeap());
 }
@@ -600,14 +701,15 @@ void setup() {
     digitalWrite(LED_PIN, LOW);
   }
 
-  // Button initial stable state (do not mis-trigger long press on boot)
-  g_btn.lastRawPressed = (digitalRead(BOOT_PIN) == LOW);
-  g_btn.stablePressed = g_btn.lastRawPressed;
-  g_btn.lastDebounceMs = millis();
+  // Button initial state (do not mis-trigger long press on boot)
+  g_btn.pressed = (digitalRead(BOOT_PIN) == LOW);
   g_btn.pressStartMs = millis();
   // A press already held during boot (GPIO9 strapping) must not reconfigure WiFi;
   // only a fresh press during runtime can trigger the long-press action.
-  g_btn.longFired = g_btn.lastRawPressed;
+  g_btn.longFired = g_btn.pressed;
+  g_isrLevel = g_btn.pressed;
+  g_isrLastEdgeMs = millis();
+  attachInterrupt(digitalPinToInterrupt(BOOT_PIN), bootButtonIsr, CHANGE);
 
   // OLED init (SW_I2C as required)
   u8g2.setI2CAddress(0x3C << 1);  // 8-bit address
@@ -631,7 +733,6 @@ void setup() {
   }
 
   g_lastStatusMs = millis();
-  g_lastDrawMs = 0;
 }
 
 void loop() {
@@ -642,8 +743,10 @@ void loop() {
   handleTime();
   handleRestart();
 
-  if (now - g_lastDrawMs >= 250) {
-    g_lastDrawMs = now;
+  // Redraw only when the visible content changed (see buildDisplayKey()).
+  String displayKey = buildDisplayKey();
+  if (displayKey != g_lastDisplayKey) {
+    g_lastDisplayKey = displayKey;
     renderDisplay();
   }
 
