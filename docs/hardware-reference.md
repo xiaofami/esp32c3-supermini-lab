@@ -24,6 +24,21 @@
 
 ## 3. 针脚 / 外设表
 
+### 3.0 速查表（关键外设）
+
+| 功能 | 引脚 | 状态 | 备注 |
+|---|---|---|---|
+| OLED SDA | **GPIO5** | ✅ 实测 | I2C 数据 |
+| OLED SCL | **GPIO6** | ✅ 实测 | I2C 时钟 |
+| BOOT 按钮 | **GPIO9** | ✅ 用户确认 | INPUT_PULLUP，按下为低；strapping pin |
+| RST 按钮 | EN（复位） | ✅ 用户确认 | 硬件复位，非 GPIO 输入 |
+| 蓝色 LED | **GPIO8** | ✅ 用户目视确认 | 低电平点亮，支持 PWM；strapping pin |
+| USB-CDC 串口 | GPIO18 / GPIO19 | 代码约定 | USB D-/D+，`/dev/ttyACM0` |
+| UART0 | GPIO20 / GPIO21 | 代码约定 | 保留，勿作他用 |
+| SPI Flash | GPIO11–GPIO17 | 芯片内部 | 不可用作普通 IO |
+
+> 说明：表中“用户确认”来自实物观察/操作（2026-12-18）；“代码约定”来自 Arduino-ESP32 的默认映射。板子两侧排针的丝印编号与 GPIO 的完整对应关系尚未逐一实测，如需外接扩展请先核对丝印与本文档。
+
 ### 3.1 I2C OLED 屏幕（已实测）
 
 | 信号 | GPIO | 状态 | 备注 |
