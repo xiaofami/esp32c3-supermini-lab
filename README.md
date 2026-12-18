@@ -3,6 +3,8 @@
 基于 **ESP32-C3 Supermini** 的固件与实验代码集合。每个项目独立放在 `projects/` 下，
 共享的文档与脚本分别放在 `docs/`、`tools/`。
 
+![开发板实物图](docs/images/board.jpg)
+
 ## 硬件简介
 
 - **开发板**：ESP32-C3 Supermini（RISC-V，WiFi + BLE）
