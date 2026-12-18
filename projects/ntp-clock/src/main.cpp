@@ -4,6 +4,7 @@
  * - WiFi: NVS credentials + SoftAP web config (http://192.168.4.1)
  * - NTP: UTC+8 (CST-8)
  * - BOOT button GPIO9: short press page switch, long press clear WiFi creds
+ * - Onboard blue LED GPIO8 (active LOW): non-blocking status indicator
  */
 
 #include <Arduino.h>
@@ -18,7 +19,7 @@ static const int PIN_I2C_SDA = 5;
 static const int PIN_I2C_SCL = 6;
 static const uint8_t OLED_ADDR_7BIT = 0x3C;
 static const int BOOT_PIN = 9;  // GPIO9, INPUT_PULLUP, active LOW
-static const int LED_PIN = -1;  // not confirmed, disabled
+static const int STATUS_LED_PIN = 8;  // onboard blue LED, active LOW (LOW = on)
 
 // SW_I2C constructor: (rotation, clock, data, reset)
 U8G2_SSD1306_72X40_ER_F_SW_I2C u8g2(U8G2_R0, /*clock=*/PIN_I2C_SCL, /*data=*/PIN_I2C_SDA, U8X8_PIN_NONE);
@@ -58,6 +59,9 @@ static unsigned long g_lastStatusMs = 0;
 static String g_apSsid = "";
 static bool g_webStarted = false;
 static unsigned long g_restartAtMs = 0;  // 0 = no pending restart
+static unsigned long g_lastLedToggleMs = 0;
+static bool g_ledBlinkOn = false;
+static bool g_ledSteady = false;  // LEDC attached for the steady-glow state
 
 // ---------------------------- UI/Button state ----------------------------
 static int g_page = 0;  // 0=time, 1=status/date
@@ -682,8 +686,71 @@ static void printStatus() {
   Serial.println(ESP.getFreeHeap());
 }
 
+// ---------------------------- Status LED (GPIO8, active LOW) ----------------------------
+// The onboard blue LED is wired active LOW: driving the pin LOW turns it on.
+// GPIO8 is also an ESP32-C3 strapping pin, so setup() drives it HIGH (off) first.
+static void ledOn() {
+  digitalWrite(STATUS_LED_PIN, LOW);  // active LOW
+}
+
+static void ledOff() {
+  digitalWrite(STATUS_LED_PIN, HIGH);
+}
+
+static void ledBrightness(uint8_t b) {
+  analogWrite(STATUS_LED_PIN, 255 - b);  // active LOW: invert the duty
+}
+
+// Non-blocking blink pattern for the current state (toggle interval below):
+// AP_CONFIG = fast (150ms), CONNECTING = medium (400ms),
+// CONNECTED waiting for NTP = slow (800ms), time synced = soft steady glow.
+static void updateStatusLed() {
+  unsigned long now = millis();
+
+  if (g_wifiState == WifiState::CONNECTED && g_timeSynced) {
+    if (!g_ledSteady) {
+      g_ledSteady = true;
+      ledBrightness(40);  // soft glow
+    }
+    return;
+  }
+
+  if (g_ledSteady) {
+    // Leaving the steady state: release the LEDC channel so digitalWrite works.
+    g_ledSteady = false;
+    ledcDetachPin(STATUS_LED_PIN);
+    pinMode(STATUS_LED_PIN, OUTPUT);
+    ledOff();
+    // Restart the blink phase deterministically from the "off" state.
+    g_lastLedToggleMs = now;
+    g_ledBlinkOn = false;
+  }
+
+  unsigned long interval;
+  switch (g_wifiState) {
+    case WifiState::AP_CONFIG: interval = 150; break;  // fast
+    case WifiState::CONNECTING: interval = 400; break;  // medium
+    case WifiState::CONNECTED: interval = 800; break;   // slow (waiting for NTP)
+    default: interval = 400; break;                     // IDLE before WiFi init
+  }
+
+  if (now - g_lastLedToggleMs >= interval) {
+    g_lastLedToggleMs = now;
+    g_ledBlinkOn = !g_ledBlinkOn;
+    if (g_ledBlinkOn) {
+      ledOn();
+    } else {
+      ledOff();
+    }
+  }
+}
+
 // ---------------------------- Arduino setup/loop ----------------------------
 void setup() {
+  // GPIO8 is an ESP32-C3 strapping pin: drive it HIGH (LED off) before anything else.
+  pinMode(STATUS_LED_PIN, OUTPUT);
+  digitalWrite(STATUS_LED_PIN, HIGH);
+
   Serial.begin(115200);
   // USB CDC on boot is configured by build flags; give it a moment to enumerate
   delay(800);
@@ -696,10 +763,6 @@ void setup() {
   Serial.println(WiFi.macAddress());
 
   pinMode(BOOT_PIN, INPUT_PULLUP);
-  if (LED_PIN >= 0) {
-    pinMode(LED_PIN, OUTPUT);
-    digitalWrite(LED_PIN, LOW);
-  }
 
   // Button initial state (do not mis-trigger long press on boot)
   g_btn.pressed = (digitalRead(BOOT_PIN) == LOW);
@@ -742,6 +805,7 @@ void loop() {
   handleWifi();
   handleTime();
   handleRestart();
+  updateStatusLed();
 
   // Redraw only when the visible content changed (see buildDisplayKey()).
   String displayKey = buildDisplayKey();
