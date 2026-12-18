@@ -1,0 +1,21 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+.cache/
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# 本地日志/缓存
+*.log
+__pycache__/
+*.pyc
+
+# 本机 OpenCode 环境文件（不进仓库）
+opencode-free-call.sh
+oc_bridge.py
+OC_BRIDGE_USAGE.md
